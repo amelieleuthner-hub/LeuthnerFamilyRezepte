@@ -1,0 +1,847 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Familie Rezept Manager</title>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.0.0/firebase-app.js";
+        import { getDatabase, ref, set, get, onValue } from "https://www.gstatic.com/firebasejs/10.0.0/firebase-database.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyDwVlHVQOz4K9eSjV2V2Nq-_HOR3FLttGc",
+            authDomain: "leuthner-rezept-app.firebaseapp.com",
+            databaseURL: "https://leuthner-rezept-app-default-rtdb.europe-west1.firebasedatabase.app",
+            projectId: "leuthner-rezept-app",
+            storageBucket: "leuthner-rezept-app.firebasestorage.app",
+            messagingSenderId: "155508640703",
+            appId: "1:155508640703:web:b0b927f965dfcece72af0a",
+            measurementId: "G-6GQM6XJ2WM"
+        };
+
+        const app = initializeApp(firebaseConfig);
+        const db  = getDatabase(app);
+
+        let recipes = [];
+        let weekPlan = { monday:null,tuesday:null,wednesday:null,thursday:null,friday:null,saturday:null,sunday:null };
+        let currentSort = "alphabetical";
+
+        // ── Firebase sync ──────────────────────────────────────────────────
+        onValue(ref(db,"recipes"), snap => {
+            recipes = snap.val() ? Object.values(snap.val()) : [];
+            renderRecipes(); renderWeekPlan(); generateShoppingList();
+            showSync("✅ Synchronisiert");
+        });
+        onValue(ref(db,"weekPlan"), snap => {
+            weekPlan = snap.val() || { monday:null,tuesday:null,wednesday:null,thursday:null,friday:null,saturday:null,sunday:null };
+            renderWeekPlan(); generateShoppingList();
+        });
+        function saveCloud() {
+            const obj = {}; recipes.forEach(r => obj[r.id] = r);
+            set(ref(db,"recipes"), obj);
+            set(ref(db,"weekPlan"), weekPlan);
+            showSync("☁️ Gespeichert");
+        }
+        function showSync(msg) {
+            const el = document.getElementById("syncStatus");
+            if(el){ el.textContent=msg; el.style.opacity="1"; setTimeout(()=>el.style.opacity="0.5",3000); }
+        }
+
+        // ── Nährwert-Berechnung via Open Food Facts ───────────────────────
+        // Cache um doppelte API-Calls zu vermeiden
+        const nutritionCache = {};
+
+        // Deutsch → Englisch Übersetzungen für häufige Zutaten
+        const deToEn = {
+            "ei":"egg","eier":"egg","rote paprika":"red bell pepper","paprika":"bell pepper",
+            "feta":"feta cheese","frühlingszwiebel":"spring onion","frühlingszwiebeln":"spring onion",
+            "streu-gouda":"gouda cheese","gouda":"gouda cheese","salz":"salt","pfeffer":"black pepper",
+            "kräuter":"herbs","olivenöl":"olive oil","öl":"vegetable oil","butter":"butter",
+            "milch":"milk","sahne":"heavy cream","mehl":"wheat flour","zucker":"sugar",
+            "knoblauch":"garlic","zwiebel":"onion","zwiebeln":"onion","tomate":"tomato",
+            "tomaten":"tomato","kartoffel":"potato","kartoffeln":"potato","möhre":"carrot",
+            "möhren":"carrot","karotte":"carrot","karotten":"carrot","brokkoli":"broccoli",
+            "spinat":"spinach","gurke":"cucumber","zucchini":"zucchini","aubergine":"eggplant",
+            "hähnchen":"chicken breast","hähnchenbrustfilet":"chicken breast","rinderhack":"ground beef",
+            "hackfleisch":"ground beef","lachs":"salmon","thunfisch":"tuna","speck":"bacon",
+            "bacon":"bacon","wurst":"sausage","schinken":"ham","parmesan":"parmesan cheese",
+            "mozzarella":"mozzarella","frischkäse":"cream cheese","joghurt":"yogurt",
+            "quark":"quark cheese","spaghetti":"spaghetti","nudeln":"pasta","reis":"rice",
+            "brot":"bread","toast":"white bread","haferflocken":"oats","linsen":"lentils",
+            "kichererbsen":"chickpeas","bohnen":"beans","mais":"corn","erbsen":"peas",
+            "champignons":"mushrooms","pilze":"mushrooms","apfel":"apple","banane":"banana",
+            "orange":"orange","zitrone":"lemon","erdbeere":"strawberry","erdbeeren":"strawberry",
+            "himbeere":"raspberry","himbeeren":"raspberry","walnuss":"walnut","walnüsse":"walnut",
+            "mandel":"almond","mandeln":"almond","honig":"honey","marmelade":"jam",
+            "schokolade":"chocolate","kakao":"cocoa powder","vanille":"vanilla",
+            "zimt":"cinnamon","tomatenmark":"tomato paste","tomatensauce":"tomato sauce",
+            "gemüsebrühe":"vegetable broth","hühnerbrühe":"chicken broth","essig":"vinegar",
+            "senf":"mustard","ketchup":"ketchup","mayonnaise":"mayonnaise","sojasoße":"soy sauce",
+            "ingwer":"ginger","kurkuma":"turmeric","paprikapulver":"paprika powder",
+            "oregano":"oregano","basilikum":"basil","petersilie":"parsley","thymian":"thyme",
+            "rosmarin":"rosemary","lorbeer":"bay leaf","muskat":"nutmeg","chili":"chili pepper"
+        };
+
+        function translateIngredient(name) {
+            const lower = name.toLowerCase().trim();
+            // Exakter Treffer
+            if (deToEn[lower]) return deToEn[lower];
+            // Teilweiser Treffer (z.B. "Rote Paprika gewürfelt" → "red bell pepper")
+            for (const [de, en] of Object.entries(deToEn)) {
+                if (lower.includes(de)) return en;
+            }
+            return lower; // Original zurückgeben wenn kein Treffer
+        }
+
+        async function fetchNutrition(ingredientName) {
+            const key = ingredientName.toLowerCase().trim();
+            if (nutritionCache[key]) return nutritionCache[key];
+
+            const searchTerm = translateIngredient(key);
+
+            // 1. Versuch: Open Food Facts (mit englischem Begriff)
+            try {
+                const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchTerm)}&search_simple=1&action=process&json=1&page_size=3&fields=product_name,nutriments`;
+                const res = await fetch(url);
+                const data = await res.json();
+                if (data.products) {
+                    for (const product of data.products) {
+                        const n = product.nutriments || {};
+                        const kcal = parseFloat(n["energy-kcal_100g"]) || 0;
+                        if (kcal > 0) {
+                            const result = {
+                                kcal,
+                                protein: parseFloat(n["proteins_100g"])      || 0,
+                                carbs:   parseFloat(n["carbohydrates_100g"]) || 0,
+                                fat:     parseFloat(n["fat_100g"])           || 0
+                            };
+                            nutritionCache[key] = result;
+                            return result;
+                        }
+                    }
+                }
+            } catch(e) {}
+
+            // 2. Fallback: USDA FoodData Central (kein API-Key nötig für Demo-Daten)
+            const usdaFallback = {
+                "egg":            {kcal:155, protein:13,  carbs:1.1, fat:11},
+                "red bell pepper":{kcal:31,  protein:1,   carbs:6,   fat:0.3},
+                "bell pepper":    {kcal:31,  protein:1,   carbs:6,   fat:0.3},
+                "feta cheese":    {kcal:264, protein:14,  carbs:4,   fat:21},
+                "gouda cheese":   {kcal:356, protein:25,  carbs:2,   fat:28},
+                "spring onion":   {kcal:32,  protein:1.8, carbs:7.3, fat:0.2},
+                "salt":           {kcal:0,   protein:0,   carbs:0,   fat:0},
+                "black pepper":   {kcal:251, protein:10,  carbs:64,  fat:3},
+                "herbs":          {kcal:40,  protein:3,   carbs:5,   fat:1},
+                "olive oil":      {kcal:884, protein:0,   carbs:0,   fat:100},
+                "vegetable oil":  {kcal:884, protein:0,   carbs:0,   fat:100},
+                "butter":         {kcal:717, protein:0.9, carbs:0.1, fat:81},
+                "milk":           {kcal:61,  protein:3.2, carbs:4.8, fat:3.3},
+                "heavy cream":    {kcal:340, protein:2.4, carbs:2.9, fat:36},
+                "wheat flour":    {kcal:364, protein:10,  carbs:76,  fat:1},
+                "sugar":          {kcal:387, protein:0,   carbs:100, fat:0},
+                "garlic":         {kcal:149, protein:6.4, carbs:33,  fat:0.5},
+                "onion":          {kcal:40,  protein:1.1, carbs:9.3, fat:0.1},
+                "tomato":         {kcal:18,  protein:0.9, carbs:3.9, fat:0.2},
+                "potato":         {kcal:77,  protein:2,   carbs:17,  fat:0.1},
+                "carrot":         {kcal:41,  protein:0.9, carbs:10,  fat:0.2},
+                "broccoli":       {kcal:34,  protein:2.8, carbs:7,   fat:0.4},
+                "spinach":        {kcal:23,  protein:2.9, carbs:3.6, fat:0.4},
+                "cucumber":       {kcal:15,  protein:0.7, carbs:3.6, fat:0.1},
+                "zucchini":       {kcal:17,  protein:1.2, carbs:3.1, fat:0.3},
+                "eggplant":       {kcal:25,  protein:1,   carbs:6,   fat:0.2},
+                "chicken breast": {kcal:165, protein:31,  carbs:0,   fat:3.6},
+                "ground beef":    {kcal:254, protein:26,  carbs:0,   fat:17},
+                "salmon":         {kcal:208, protein:20,  carbs:0,   fat:13},
+                "tuna":           {kcal:132, protein:28,  carbs:0,   fat:1.3},
+                "bacon":          {kcal:541, protein:37,  carbs:1.4, fat:42},
+                "sausage":        {kcal:301, protein:12,  carbs:2.4, fat:27},
+                "ham":            {kcal:145, protein:21,  carbs:1.5, fat:6},
+                "parmesan cheese":{kcal:431, protein:38,  carbs:4,   fat:29},
+                "mozzarella":     {kcal:280, protein:28,  carbs:2.2, fat:17},
+                "cream cheese":   {kcal:342, protein:6,   carbs:4.1, fat:34},
+                "yogurt":         {kcal:59,  protein:3.5, carbs:5,   fat:3.3},
+                "spaghetti":      {kcal:371, protein:13,  carbs:74,  fat:1.5},
+                "pasta":          {kcal:371, protein:13,  carbs:74,  fat:1.5},
+                "rice":           {kcal:365, protein:7,   carbs:80,  fat:0.7},
+                "bread":          {kcal:265, protein:9,   carbs:49,  fat:3.2},
+                "oats":           {kcal:389, protein:17,  carbs:66,  fat:7},
+                "lentils":        {kcal:116, protein:9,   carbs:20,  fat:0.4},
+                "chickpeas":      {kcal:164, protein:9,   carbs:27,  fat:2.6},
+                "apple":          {kcal:52,  protein:0.3, carbs:14,  fat:0.2},
+                "banana":         {kcal:89,  protein:1.1, carbs:23,  fat:0.3},
+                "mushrooms":      {kcal:22,  protein:3.1, carbs:3.3, fat:0.3},
+                "tomato paste":   {kcal:82,  protein:4.3, carbs:19,  fat:0.5},
+                "vegetable broth":{kcal:7,   protein:0.1, carbs:1.4, fat:0.2},
+                "honey":          {kcal:304, protein:0.3, carbs:82,  fat:0},
+                "chocolate":      {kcal:546, protein:5,   carbs:60,  fat:31},
+                "cocoa powder":   {kcal:228, protein:20,  carbs:58,  fat:14}
+            };
+
+            if (usdaFallback[searchTerm]) {
+                nutritionCache[key] = usdaFallback[searchTerm];
+                return usdaFallback[searchTerm];
+            }
+            return null;
+        }
+
+        // Gesamte Nährwerte für alle Zutaten berechnen
+        window.calculateNutrition = async function() {
+            const btn = document.getElementById("calcBtn");
+            btn.textContent = "⏳ Berechne…";
+            btn.disabled = true;
+
+            const servings = parseInt(document.getElementById("recipeServings").value) || 1;
+            let totalKcal=0, totalProtein=0, totalCarbs=0, totalFat=0;
+            let found=0, missing=[];
+
+            const items = document.querySelectorAll(".ingredient-item");
+            for (const item of items) {
+                const name   = item.querySelector(".ingredient-name").value.trim();
+                const amount = parseFloat(item.querySelector(".ingredient-amount").value) || 0;
+                const unit   = item.querySelector(".ingredient-unit").value.trim().toLowerCase();
+                if (!name || !amount) continue;
+
+                // Einheit in Gramm umrechnen (näherungsweise)
+                let grams = amount;
+                if (unit === "kg") grams = amount * 1000;
+                else if (unit === "ml" || unit === "l") grams = unit === "l" ? amount * 1000 : amount;
+                else if (unit === "stück" || unit === "stk" || unit === "ei" || unit === "eier") grams = amount * 60;
+                else if (unit === "el" || unit === "esslöffel") grams = amount * 15;
+                else if (unit === "tl" || unit === "teelöffel") grams = amount * 5;
+                else if (unit === "prise") grams = 1;
+
+                const nutr = await fetchNutrition(name);
+                const indicator = item.querySelector(".nutr-indicator");
+                if (nutr && nutr.kcal > 0) {
+                    const factor = grams / 100;
+                    totalKcal    += nutr.kcal    * factor;
+                    totalProtein += nutr.protein * factor;
+                    totalCarbs   += nutr.carbs   * factor;
+                    totalFat     += nutr.fat     * factor;
+                    if (indicator) { indicator.textContent="✅"; indicator.title=`${Math.round(nutr.kcal)} kcal/100g gefunden`; }
+                    found++;
+                } else {
+                    if (indicator) { indicator.textContent="❓"; indicator.title="Keine Daten gefunden"; }
+                    missing.push(name);
+                }
+            }
+
+            const perServing = {
+                kcal:    Math.round(totalKcal    / servings),
+                protein: Math.round(totalProtein / servings * 10) / 10,
+                carbs:   Math.round(totalCarbs   / servings * 10) / 10,
+                fat:     Math.round(totalFat     / servings * 10) / 10
+            };
+
+            document.getElementById("caloriesPerServing").value = perServing.kcal;
+            document.getElementById("proteinPerServing").value  = perServing.protein;
+            document.getElementById("carbsPerServing").value    = perServing.carbs;
+            document.getElementById("fatPerServing").value      = perServing.fat;
+
+            // Nährwert-Vorschau aktualisieren
+            updateNutritionPreview(perServing);
+
+            btn.textContent = `✅ Berechnet (${found} Zutaten)`;
+            btn.disabled = false;
+
+            if (missing.length > 0) {
+                const warn = document.getElementById("nutritionWarn");
+                warn.textContent = `⚠️ Keine Daten für: ${missing.join(", ")} – bitte manuell ausfüllen.`;
+                warn.style.display = "block";
+            } else {
+                document.getElementById("nutritionWarn").style.display = "none";
+            }
+        };
+
+        function updateNutritionPreview(n) {
+            const preview = document.getElementById("nutritionPreview");
+            if (!preview) return;
+            preview.style.display = "grid";
+            document.getElementById("prev-kcal").textContent    = n.kcal    + " kcal";
+            document.getElementById("prev-protein").textContent = n.protein + " g";
+            document.getElementById("prev-carbs").textContent   = n.carbs   + " g";
+            document.getElementById("prev-fat").textContent     = n.fat     + " g";
+        }
+
+        // ── Tab Navigation ─────────────────────────────────────────────────
+        document.querySelectorAll(".nav-btn").forEach(btn => {
+            btn.addEventListener("click", e => {
+                document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+                document.querySelectorAll(".content").forEach(c => c.classList.remove("active"));
+                e.target.classList.add("active");
+                const tab = e.target.getAttribute("data-tab");
+                document.getElementById(tab).classList.add("active");
+                if(tab==="einkaufsliste") generateShoppingList();
+                if(tab==="wochenplan")   renderWeekPlan();
+            });
+        });
+
+        // ── Zutaten ────────────────────────────────────────────────────────
+        window.addIngredient = function() {
+            const list = document.getElementById("ingredientsList");
+            const item = document.createElement("div");
+            item.className = "ingredient-item";
+            item.innerHTML = `
+                <div class="ingredient-input">
+                    <input type="text"   class="ingredient-name"   placeholder="z.B. Spaghetti">
+                    <input type="number" class="ingredient-amount" placeholder="Menge" step="0.1" min="0">
+                    <input type="text"   class="ingredient-unit"   placeholder="g / ml / Stück">
+                </div>
+                <span class="nutr-indicator" title="">⬜</span>
+                <button type="button" class="ingredient-remove" onclick="this.parentElement.remove()">✕</button>`;
+            list.appendChild(item);
+        };
+
+        // ── Rezept speichern ───────────────────────────────────────────────
+        window.saveRecipe = function() {
+            const name = document.getElementById("recipeName").value.trim();
+            const desc = document.getElementById("recipeDescription").value.trim();
+            if(!name || !desc){ showError("errorMsg2","Bitte Name und Zubereitung ausfüllen"); return; }
+
+            const ingredients = [];
+            document.querySelectorAll(".ingredient-item").forEach(item => {
+                const n = item.querySelector(".ingredient-name").value.trim();
+                const a = parseFloat(item.querySelector(".ingredient-amount").value) || 0;
+                const u = item.querySelector(".ingredient-unit").value.trim();
+                if(n) ingredients.push({name:n, amount:a, unit:u});
+            });
+
+            const recipe = {
+                id:         Date.now().toString(),
+                name,
+                time:       parseInt(document.getElementById("recipeTime").value)       || 30,
+                difficulty: parseInt(document.getElementById("recipeDifficulty").value) || 3,
+                servings:   parseInt(document.getElementById("recipeServings").value)   || 4,
+                description: desc,
+                ingredients,
+                nutrition: {
+                    calories: parseFloat(document.getElementById("caloriesPerServing").value) || 0,
+                    protein:  parseFloat(document.getElementById("proteinPerServing").value)  || 0,
+                    carbs:    parseFloat(document.getElementById("carbsPerServing").value)    || 0,
+                    fat:      parseFloat(document.getElementById("fatPerServing").value)      || 0
+                },
+                createdAt: new Date().toISOString()
+            };
+
+            recipes.push(recipe);
+            saveCloud();
+            showSuccess("successMsg2", `"${name}" gespeichert & synchronisiert ☁️`);
+            resetForm();
+        };
+
+        // ── Rezepte rendern ────────────────────────────────────────────────
+        function renderRecipes() {
+            const container = document.getElementById("recipesList");
+            if(!container) return;
+            container.innerHTML = "";
+            const sorted = [...recipes].sort((a,b) => {
+                switch(currentSort){
+                    case "time":        return a.time - b.time;
+                    case "ingredients": return a.ingredients.length - b.ingredients.length;
+                    case "prep":        return a.difficulty - b.difficulty;
+                    default:            return a.name.localeCompare(b.name,"de");
+                }
+            });
+            if(!sorted.length){ container.innerHTML="<p class=\"empty-state\">Noch keine Rezepte. Füge dein erstes hinzu! 👆</p>"; return; }
+            sorted.forEach(r => {
+                const inPlan = Object.values(weekPlan).includes(r.id);
+                const card = document.createElement("div");
+                card.className = "recipe-card" + (inPlan?" highlight":"");
+                card.innerHTML = `
+                    <div class="recipe-info">
+                        <h3>${r.name} ${inPlan?"📅":""}</h3>
+                        <div class="recipe-meta">
+                            <span>⏱️ ${r.time} Min</span>
+                            <span>🍽️ ${r.servings} Port.</span>
+                            <span>${"⭐".repeat(r.difficulty)}</span>
+                            <span>🧂 ${r.ingredients.length} Zutaten</span>
+                        </div>
+                        <div class="nutrition-bar">
+                            <div class="nutr-pill kcal">${r.nutrition.calories} kcal</div>
+                            <div class="nutr-pill protein">🥩 ${r.nutrition.protein}g Protein</div>
+                            <div class="nutr-pill carbs">🌾 ${r.nutrition.carbs}g KH</div>
+                            <div class="nutr-pill fat">🧈 ${r.nutrition.fat}g Fett</div>
+                        </div>
+                    </div>
+                    <div class="recipe-actions">
+                        <button class="btn-plan"   onclick="planRecipe('${r.id}')">📅 Planen</button>
+                        <button class="btn-edit"   onclick="editRecipe('${r.id}')">✏️ Bearbeiten</button>
+                        <button class="btn-delete" onclick="deleteRecipe('${r.id}')">🗑️ Löschen</button>
+                    </div>`;
+                container.appendChild(card);
+            });
+        }
+
+        window.sortRecipes = function(type) {
+            currentSort = type;
+            document.querySelectorAll(".sort-btn").forEach(b=>b.classList.remove("active"));
+            event.target.classList.add("active");
+            renderRecipes();
+        };
+        window.deleteRecipe = function(id) {
+            if(!confirm("Rezept wirklich löschen?")) return;
+            recipes = recipes.filter(r=>r.id!==id);
+            Object.keys(weekPlan).forEach(d=>{ if(weekPlan[d]===id) weekPlan[d]=null; });
+            saveCloud();
+        };
+        window.planRecipe = function(id) {
+            const days = Object.keys(weekPlan);
+            for(let i=0;i<days.length;i++){ if(!weekPlan[days[i]]){ weekPlan[days[i]]=id; break; } }
+            saveCloud();
+        };
+        window.editRecipe = function(id) {
+            const r = recipes.find(x=>x.id===id);
+            if(!r) return;
+            document.getElementById("recipeName").value        = r.name;
+            document.getElementById("recipeTime").value        = r.time;
+            document.getElementById("recipeDifficulty").value  = r.difficulty;
+            document.getElementById("recipeServings").value    = r.servings;
+            document.getElementById("recipeDescription").value = r.description;
+            document.getElementById("caloriesPerServing").value= r.nutrition.calories;
+            document.getElementById("proteinPerServing").value = r.nutrition.protein;
+            document.getElementById("carbsPerServing").value   = r.nutrition.carbs;
+            document.getElementById("fatPerServing").value     = r.nutrition.fat;
+            document.getElementById("ingredientsList").innerHTML = "";
+            r.ingredients.forEach(ing => {
+                const item = document.createElement("div");
+                item.className = "ingredient-item";
+                item.innerHTML = `<div class="ingredient-input"><input type="text" class="ingredient-name" value="${ing.name}"><input type="number" class="ingredient-amount" value="${ing.amount}" step="0.1"><input type="text" class="ingredient-unit" value="${ing.unit}"></div><span class="nutr-indicator">⬜</span><button type="button" class="ingredient-remove" onclick="this.parentElement.remove()">✕</button>`;
+                document.getElementById("ingredientsList").appendChild(item);
+            });
+            updateNutritionPreview(r.nutrition);
+            recipes = recipes.filter(x=>x.id!==id);
+            saveCloud();
+            document.querySelector("[data-tab=\"neu\"]").click();
+        };
+
+        // ── Wochenplan ─────────────────────────────────────────────────────
+        function renderWeekPlan() {
+            const container = document.getElementById("weeklyPlan");
+            if(!container) return;
+            container.innerHTML = "";
+            const dayNames = ["Montag","Dienstag","Mittwoch","Donnerstag","Freitag","Samstag","Sonntag"];
+            const dayKeys  = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"];
+            // Wochenkalorien berechnen
+            let weekKcal = 0;
+            dayKeys.forEach((key,idx) => {
+                const card = document.createElement("div");
+                card.className = "day-card" + (weekPlan[key]?"":" empty");
+                card.innerHTML = `<h3>${dayNames[idx]}</h3>`;
+                if(weekPlan[key]){
+                    const r = recipes.find(x=>x.id===weekPlan[key]);
+                    if(r){
+                        weekKcal += r.nutrition.calories * r.servings;
+                        const p = document.createElement("div");
+                        p.className = "planned-recipe";
+                        p.innerHTML = `<div><strong>${r.name}</strong><small>${r.time} min · ${r.nutrition.calories} kcal/Port.</small></div><button class="remove-plan" onclick="removeFromPlan('${key}')">✕</button>`;
+                        card.appendChild(p);
+                    }
+                } else {
+                    const sel = document.createElement("select");
+                    sel.innerHTML = "<option value=\"\">-- Rezept wählen --</option>";
+                    recipes.forEach(r=>{const o=document.createElement("option");o.value=r.id;o.textContent=r.name;sel.appendChild(o);});
+                    sel.addEventListener("change",e=>{ if(e.target.value){ weekPlan[key]=e.target.value; saveCloud(); } });
+                    card.appendChild(sel);
+                }
+                container.appendChild(card);
+            });
+            const summary = document.getElementById("weekSummary");
+            if(summary && weekKcal>0) summary.textContent = `Woche gesamt: ~${weekKcal.toLocaleString("de-DE")} kcal`;
+        }
+        window.removeFromPlan = function(day){ weekPlan[day]=null; saveCloud(); };
+        window.clearWeekPlan  = function(){ if(!confirm("Wochenplan löschen?")) return; Object.keys(weekPlan).forEach(d=>weekPlan[d]=null); saveCloud(); };
+
+        // ── Einkaufsliste ──────────────────────────────────────────────────
+        function generateShoppingList() {
+            const container = document.getElementById("shoppingList");
+            if(!container) return;
+            container.innerHTML = "";
+            const ingredients = {};
+            Object.values(weekPlan).forEach(id => {
+                if(!id) return;
+                const r = recipes.find(x=>x.id===id);
+                if(!r) return;
+                r.ingredients.forEach(ing => {
+                    const k = ing.name.toLowerCase();
+                    if(!ingredients[k]) ingredients[k]={name:ing.name,total:0,unit:ing.unit};
+                    ingredients[k].total += ing.amount;
+                });
+            });
+            if(!Object.keys(ingredients).length){
+                container.innerHTML="<p class=\"empty-state\">Noch keine Rezepte im Wochenplan.</p>"; return;
+            }
+            const cats = {
+                "🥦 Obst & Gemüse":    ["tomate","salat","kartoffel","zwiebel","knoblauch","paprika","zucchini","aubergine","apfel","birne","banane","orange","möhre","karotte","brokkoli","spinat","gurke","lauch","sellerie"],
+                "🥩 Fleisch & Fisch":  ["hähnchen","rind","schwein","fisch","lachs","forelle","huhn","pute","wurst","hack","steak","thunfisch"],
+                "🧀 Milchprodukte":    ["milch","käse","butter","joghurt","creme","sahne","quark","parmesan","mozzarella","frischkäse"],
+                "🌾 Getreide & Brot":  ["spaghetti","pasta","brot","mehl","reis","nudel","hafer","couscous","quinoa","lasagne","penne"],
+                "🥚 Eier & Sonstiges": []
+            };
+            Object.values(ingredients).forEach(ing => {
+                let found=false;
+                for(const [cat,items] of Object.entries(cats)){
+                    if(cat!=="🥚 Eier & Sonstiges" && items.some(i=>ing.name.toLowerCase().includes(i))){found=true;break;}
+                }
+                if(!found) cats["🥚 Eier & Sonstiges"].push(ing.name.toLowerCase());
+            });
+            for(const [cat,items] of Object.entries(cats)){
+                const toShow = Object.values(ingredients).filter(ing=>items.some(i=>ing.name.toLowerCase().includes(i)));
+                if(!toShow.length) continue;
+                const div = document.createElement("div");
+                div.className = "shopping-category";
+                div.innerHTML = `<h4>${cat}</h4>`;
+                toShow.forEach(ing=>{
+                    const item=document.createElement("div"); item.className="shopping-item";
+                    item.innerHTML=`<input type="checkbox" onchange="this.parentElement.classList.toggle('checked')"><span>${ing.name} — ${ing.total} ${ing.unit}</span>`;
+                    div.appendChild(item);
+                });
+                container.appendChild(div);
+            }
+        }
+        window.printShoppingList = function(){
+            const w=window.open("","","width=800,height=600");
+            w.document.write(`<html><head><title>Einkaufsliste</title><style>body{font-family:Arial;padding:20px}h4{color:#667eea;margin-top:15px}.shopping-item{padding:6px;border-bottom:1px solid #eee}</style></head><body><h1>🛒 Einkaufsliste</h1><p>${new Date().toLocaleDateString("de-DE")}</p>${document.getElementById("shoppingList").innerHTML}</body></html>`);
+            w.document.close(); w.print();
+        };
+        window.downloadShoppingList = function(){
+            let txt="Einkaufsliste\n"+new Date().toLocaleDateString("de-DE")+"\n\n";
+            document.querySelectorAll(".shopping-category").forEach(cat=>{
+                txt+="\n"+cat.querySelector("h4").textContent+"\n";
+                cat.querySelectorAll(".shopping-item span").forEach(s=>txt+="☐ "+s.textContent+"\n");
+            });
+            const a=document.createElement("a");
+            a.href=URL.createObjectURL(new Blob([txt],{type:"text/plain"}));
+            a.download="Einkaufsliste_"+new Date().toISOString().split("T")[0]+".txt";
+            a.click();
+        };
+
+        // ── Hilfsfunktionen ────────────────────────────────────────────────
+        function resetForm(){
+            ["recipeName","recipeDescription","caloriesPerServing","proteinPerServing","carbsPerServing","fatPerServing"].forEach(id=>document.getElementById(id).value="");
+            document.getElementById("recipeTime").value="30";
+            document.getElementById("recipeDifficulty").value="3";
+            document.getElementById("recipeServings").value="4";
+            document.getElementById("ingredientsList").innerHTML="";
+            document.getElementById("nutritionWarn").style.display="none";
+            document.getElementById("nutritionPreview").style.display="none";
+            document.getElementById("calcBtn").textContent="🔬 Nährwerte automatisch berechnen";
+            document.getElementById("calcBtn").disabled=false;
+        }
+        function showSuccess(id,msg){const e=document.getElementById(id);e.textContent=msg;e.style.display="block";setTimeout(()=>e.style.display="none",4000);}
+        function showError(id,msg){const e=document.getElementById(id);e.textContent=msg;e.style.display="block";setTimeout(()=>e.style.display="none",4000);}
+
+
+        // ── Rezept importieren ─────────────────────────────────────────────
+        window.importRecipe = function() {
+            const raw = document.getElementById("importJson").value.trim();
+            if (!raw) { showError("importError", "Bitte JSON-Code einfügen"); return; }
+            let data;
+            try {
+                // Auch Array-Import unterstützen
+                data = JSON.parse(raw);
+            } catch(e) {
+                showError("importError", "Ungültiges JSON-Format. Bitte prüfe den Code auf Tippfehler.");
+                return;
+            }
+            const toImport = Array.isArray(data) ? data : [data];
+            let imported = 0;
+            toImport.forEach(r => {
+                if (!r.name) return;
+                const recipe = {
+                    id:          Date.now().toString() + Math.random().toString(36).slice(2),
+                    name:        r.name || "Unbekannt",
+                    time:        parseInt(r.time)       || 30,
+                    difficulty:  parseInt(r.difficulty) || 2,
+                    servings:    parseInt(r.servings)   || 4,
+                    description: r.description          || "",
+                    ingredients: Array.isArray(r.ingredients) ? r.ingredients : [],
+                    nutrition: {
+                        calories: parseFloat(r.nutrition?.calories) || 0,
+                        protein:  parseFloat(r.nutrition?.protein)  || 0,
+                        carbs:    parseFloat(r.nutrition?.carbs)    || 0,
+                        fat:      parseFloat(r.nutrition?.fat)      || 0
+                    },
+                    createdAt: new Date().toISOString()
+                };
+                recipes.push(recipe);
+                imported++;
+            });
+            if (imported === 0) { showError("importError", "Kein gültiges Rezept gefunden"); return; }
+            saveCloud();
+            document.getElementById("importJson").value = "";
+            showSuccess("importSuccess", `✅ ${imported} Rezept${imported>1?"e":""} erfolgreich importiert & synchronisiert ☁️`);
+            setTimeout(() => document.querySelector("[data-tab=\"rezepte\"]").click(), 2000);
+        };
+
+        // ── Beispiele ──────────────────────────────────────────────────────
+        get(ref(db,"recipes")).then(snap=>{
+            if(!snap.val()){
+                const ex={
+                    "1":{id:"1",name:"Spaghetti Carbonara",time:20,difficulty:2,servings:4,description:"1. Wasser kochen\n2. Spaghetti al dente kochen\n3. Speck knusprig braten\n4. Eier mit Parmesan verrühren\n5. Heiße Pasta mit Speck mischen, Ei-Mischung unterrühren",ingredients:[{name:"Spaghetti",amount:400,unit:"g"},{name:"Bacon",amount:200,unit:"g"},{name:"Eier",amount:4,unit:"Stück"},{name:"Parmesan",amount:100,unit:"g"}],nutrition:{calories:520,protein:28,carbs:52,fat:18},createdAt:new Date().toISOString()},
+                    "2":{id:"2",name:"Gemüsesuppe",time:35,difficulty:1,servings:4,description:"1. Gemüse würfeln\n2. Zwiebeln anschwitzen\n3. Gemüsebrühe aufgießen\n4. Alles 20 Min köcheln\n5. Abschmecken",ingredients:[{name:"Möhren",amount:300,unit:"g"},{name:"Zwiebel",amount:2,unit:"Stück"},{name:"Kartoffeln",amount:400,unit:"g"},{name:"Gemüsebrühe",amount:1,unit:"l"}],nutrition:{calories:130,protein:5,carbs:22,fat:2},createdAt:new Date().toISOString()}
+                };
+                set(ref(db,"recipes"),ex);
+            }
+        });
+    </script>
+    <style>
+        *{margin:0;padding:0;box-sizing:border-box}
+        body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:linear-gradient(135deg,#667eea,#764ba2);min-height:100vh;padding:20px}
+        .container{max-width:1200px;margin:0 auto;background:white;border-radius:20px;box-shadow:0 20px 60px rgba(0,0,0,.3);overflow:hidden}
+        header{background:linear-gradient(135deg,#667eea,#764ba2);color:white;padding:30px;text-align:center}
+        header h1{font-size:2.4em;margin-bottom:6px}
+        .sync-status{font-size:13px;opacity:.6;margin-top:6px;transition:opacity 1s}
+        .nav-tabs{display:flex;background:#f5f5f5;border-bottom:2px solid #e0e0e0;flex-wrap:wrap}
+        .nav-tabs button{flex:1;min-width:130px;padding:15px;border:none;background:none;cursor:pointer;font-size:13px;font-weight:600;color:#666;border-bottom:3px solid transparent;transition:all .3s}
+        .nav-tabs button:hover{background:#e8e8e8}
+        .nav-tabs button.active{color:#667eea;border-bottom-color:#667eea}
+        .content{padding:30px;display:none}
+        .content.active{display:block}
+        .form-group{margin-bottom:15px}
+        label{display:block;margin-bottom:5px;font-weight:600;color:#333;font-size:14px}
+        input[type=text],input[type=number],textarea,select{width:100%;padding:10px;border:2px solid #e0e0e0;border-radius:8px;font-family:inherit;font-size:14px;transition:border-color .3s}
+        input:focus,textarea:focus,select:focus{outline:none;border-color:#667eea;box-shadow:0 0 0 3px rgba(102,126,234,.1)}
+        textarea{resize:vertical;min-height:100px}
+        button{background:linear-gradient(135deg,#667eea,#764ba2);color:white;border:none;padding:12px 24px;border-radius:8px;cursor:pointer;font-size:14px;font-weight:600;transition:transform .2s,box-shadow .2s}
+        button:hover{transform:translateY(-2px);box-shadow:0 8px 20px rgba(102,126,234,.3)}
+        button:disabled{opacity:.6;transform:none;cursor:not-allowed}
+        /* Rezeptkarten */
+        .recipe-card{background:#f9f9f9;border:2px solid #e0e0e0;border-radius:12px;padding:15px;margin-bottom:15px;display:flex;justify-content:space-between;align-items:start;gap:15px}
+        .recipe-card.highlight{background:#fffef0;border-color:#ffd700}
+        .recipe-info h3{color:#333;margin-bottom:8px;font-size:16px}
+        .recipe-meta{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:#666;margin-bottom:10px}
+        .nutrition-bar{display:flex;gap:6px;flex-wrap:wrap}
+        .nutr-pill{padding:4px 10px;border-radius:20px;font-size:11px;font-weight:600}
+        .nutr-pill.kcal{background:#fff3cd;color:#856404}
+        .nutr-pill.protein{background:#d1e7dd;color:#0f5132}
+        .nutr-pill.carbs{background:#cfe2ff;color:#084298}
+        .nutr-pill.fat{background:#f8d7da;color:#842029}
+        .recipe-actions{display:flex;gap:6px;flex-direction:column;flex-shrink:0}
+        .recipe-actions button{padding:8px 12px;font-size:12px;white-space:nowrap}
+        .btn-delete{background:#e74c3c !important}
+        .btn-edit{background:#3498db !important}
+        .btn-plan{background:#27ae60 !important}
+        /* Grid */
+        .grid-2{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+        /* Zutaten */
+        .ingredient-item{background:#f9f9f9;border:2px solid #e0e0e0;border-radius:8px;padding:10px;margin-bottom:8px;display:flex;align-items:center;gap:8px}
+        .ingredient-input{flex:1;display:grid;grid-template-columns:2fr 1fr 1fr;gap:6px}
+        .ingredient-input input{padding:8px;font-size:13px}
+        .ingredient-remove{background:#e74c3c;padding:6px 10px;font-size:13px;flex-shrink:0}
+        .nutr-indicator{font-size:16px;cursor:help;flex-shrink:0}
+        /* Nährwert-Berechnung */
+        .calc-section{background:linear-gradient(135deg,#667eea15,#764ba215);border:2px solid #667eea30;border-radius:12px;padding:20px;margin:15px 0}
+        .calc-section h4{color:#667eea;margin-bottom:12px;font-size:15px}
+        #calcBtn{width:100%;background:linear-gradient(135deg,#27ae60,#2ecc71);margin-bottom:10px;font-size:15px}
+        #nutritionWarn{background:#fff3cd;color:#856404;padding:10px;border-radius:6px;font-size:13px;display:none;margin-top:8px}
+        #nutritionPreview{display:none;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:12px}
+        .preview-card{background:white;border-radius:8px;padding:10px;text-align:center;border:2px solid #e0e0e0}
+        .preview-card .label{font-size:10px;color:#999;font-weight:600;margin-bottom:4px;text-transform:uppercase}
+        .preview-card .value{font-size:18px;font-weight:bold;color:#667eea}
+        /* Nährwert-Inputs */
+        .nutrition-inputs{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+        /* Wochenplan */
+        .weekly-plan{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:15px}
+        .day-card{background:linear-gradient(135deg,#667eea12,#764ba212);border:2px solid #667eea25;border-radius:12px;padding:15px;min-height:160px}
+        .day-card h3{color:#667eea;margin-bottom:12px;font-size:15px}
+        .day-card.empty::after{content:"Kein Rezept geplant";display:block;color:#bbb;text-align:center;padding:25px 10px;font-style:italic;font-size:13px}
+        .planned-recipe{background:white;padding:10px;border-radius:8px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+        .planned-recipe div{flex:1} .planned-recipe strong{display:block;font-size:13px;color:#333} .planned-recipe small{color:#888;font-size:11px}
+        .remove-plan{background:#e74c3c;padding:4px 8px;font-size:12px}
+        #weekSummary{margin-top:15px;padding:12px;background:#d1e7dd;border-radius:8px;color:#0f5132;font-weight:600;font-size:14px}
+        /* Einkaufsliste */
+        .shopping-list{background:#f8f8f8;border-radius:12px;padding:15px}
+        .shopping-category{margin-bottom:20px}
+        .shopping-category h4{color:#667eea;margin-bottom:10px;font-size:14px;border-bottom:2px solid #667eea;padding-bottom:5px}
+        .shopping-item{background:white;padding:10px;margin-bottom:6px;border-radius:6px;display:flex;align-items:center;gap:10px}
+        .shopping-item input[type=checkbox]{width:18px;height:18px;cursor:pointer;accent-color:#667eea}
+        .shopping-item.checked{opacity:.5} .shopping-item.checked span{text-decoration:line-through;color:#999}
+        .shopping-item span{flex:1;font-size:14px;color:#333}
+        /* Sort */
+        .sort-controls{display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap}
+        .sort-btn{padding:8px 14px;font-size:12px;background:white;color:#667eea;border:2px solid #667eea;border-radius:6px;cursor:pointer;transition:all .3s}
+        .sort-btn.active{background:#667eea;color:white}
+        /* Messages */
+        .success-message{background:#d4edda;color:#155724;padding:12px;border-radius:6px;margin-bottom:15px;display:none}
+        .error-message{background:#f8d7da;color:#721c24;padding:12px;border-radius:6px;margin-bottom:15px;display:none}
+        .empty-state{text-align:center;color:#bbb;padding:50px;font-size:15px}
+        @media(max-width:768px){
+            .grid-2{grid-template-columns:1fr}
+            .ingredient-input{grid-template-columns:1fr}
+            .recipe-card{flex-direction:column}
+            .weekly-plan{grid-template-columns:1fr}
+            header h1{font-size:1.8em}
+            #nutritionPreview{grid-template-columns:repeat(2,1fr)}
+            .nutrition-inputs{grid-template-columns:1fr}
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <header>
+        <h1>👨‍👩‍👧‍👦 Familie Rezept Manager</h1>
+        <p>Rezepte speichern · Wochenplan · Einkaufsliste · Automatische Nährwerte</p>
+        <p id="syncStatus" class="sync-status">☁️ Verbinde mit Cloud…</p>
+    </header>
+
+    <div class="nav-tabs">
+        <button class="nav-btn active" data-tab="rezepte">📖 Rezepte</button>
+        <button class="nav-btn" data-tab="wochenplan">📅 Wochenplan</button>
+        <button class="nav-btn" data-tab="einkaufsliste">🛒 Einkaufsliste</button>
+        <button class="nav-btn" data-tab="neu">➕ Neues Rezept</button>
+        <button class="nav-btn" data-tab="importieren">📋 Importieren</button>
+    </div>
+
+    <!-- Rezepte -->
+    <div id="rezepte" class="content active">
+        <h2 style="margin-bottom:20px">Meine Rezepte</h2>
+        <div id="successMsg" class="success-message"></div>
+        <div id="errorMsg"   class="error-message"></div>
+        <div class="sort-controls">
+            <button class="sort-btn active" onclick="sortRecipes('alphabetical')">A–Z</button>
+            <button class="sort-btn" onclick="sortRecipes('time')">⏱️ Kürzeste Zeit</button>
+            <button class="sort-btn" onclick="sortRecipes('ingredients')">🧂 Wenigste Zutaten</button>
+            <button class="sort-btn" onclick="sortRecipes('prep')">✨ Einfachste</button>
+        </div>
+        <div id="recipesList"></div>
+    </div>
+
+    <!-- Wochenplan -->
+    <div id="wochenplan" class="content">
+        <h2 style="margin-bottom:8px">Wochenplan</h2>
+        <p style="margin-bottom:20px;color:#666;font-size:14px">Rezepte für jeden Tag wählen – automatisch für alle synchronisiert ☁️</p>
+        <div class="weekly-plan" id="weeklyPlan"></div>
+        <div id="weekSummary"></div>
+        <button onclick="clearWeekPlan()" style="margin-top:20px;background:#e74c3c">🗑️ Wochenplan löschen</button>
+    </div>
+
+    <!-- Einkaufsliste -->
+    <div id="einkaufsliste" class="content">
+        <h2 style="margin-bottom:8px">🛒 Einkaufsliste</h2>
+        <p style="margin-bottom:20px;color:#666;font-size:14px">Automatisch aus dem Wochenplan generiert</p>
+        <div id="shoppingList" class="shopping-list"></div>
+        <div style="display:flex;gap:12px;margin-top:20px;flex-wrap:wrap">
+            <button onclick="printShoppingList()">🖨️ Drucken</button>
+            <button onclick="downloadShoppingList()" style="background:#27ae60">📥 Downloaden</button>
+        </div>
+    </div>
+
+    <!-- Neues Rezept -->
+    <div id="neu" class="content">
+        <h2 style="margin-bottom:20px">Neues Rezept hinzufügen</h2>
+        <div id="successMsg2" class="success-message"></div>
+        <div id="errorMsg2"   class="error-message"></div>
+        <div class="grid-2">
+            <div>
+                <div class="form-group"><label>Rezeptname *</label><input type="text" id="recipeName" placeholder="z.B. Spaghetti Carbonara"></div>
+                <div class="form-group"><label>Zeitaufwand (Minuten)</label><input type="number" id="recipeTime" value="30" min="1"></div>
+                <div class="form-group"><label>Schwierigkeitsgrad</label>
+                    <select id="recipeDifficulty">
+                        <option value="1">⭐ Sehr einfach</option>
+                        <option value="2">⭐⭐ Einfach</option>
+                        <option value="3" selected>⭐⭐⭐ Mittel</option>
+                        <option value="4">⭐⭐⭐⭐ Fortgeschritten</option>
+                        <option value="5">⭐⭐⭐⭐⭐ Profi</option>
+                    </select>
+                </div>
+                <div class="form-group"><label>Portionen</label><input type="number" id="recipeServings" value="4" min="1"></div>
+                <div class="form-group"><label>Zubereitung (Schritt für Schritt) *</label><textarea id="recipeDescription" placeholder="1. Wasser aufsetzen&#10;2. ..."></textarea></div>
+            </div>
+            <div>
+                <h3 style="margin-bottom:12px">🧂 Zutaten</h3>
+                <p style="font-size:12px;color:#888;margin-bottom:10px">Tipp: Einheit z.B. g, kg, ml, l, Stück, EL, TL</p>
+                <div id="ingredientsList"></div>
+                <button onclick="addIngredient()" style="width:100%;margin-bottom:20px;background:#3498db">+ Zutat hinzufügen</button>
+
+                <!-- Automatische Nährwert-Berechnung -->
+                <div class="calc-section">
+                    <h4>🔬 Automatische Nährwertberechnung</h4>
+                    <p style="font-size:12px;color:#666;margin-bottom:12px">Trägt Kalorien & Makros automatisch ein – basierend auf Open Food Facts Datenbank</p>
+                    <button id="calcBtn" onclick="calculateNutrition()">🔬 Nährwerte automatisch berechnen</button>
+                    <div id="nutritionWarn"></div>
+                    <div id="nutritionPreview">
+                        <div class="preview-card"><div class="label">Kalorien</div><div class="value" id="prev-kcal">—</div></div>
+                        <div class="preview-card"><div class="label">Protein</div><div class="value" id="prev-protein">—</div></div>
+                        <div class="preview-card"><div class="label">Kohlenhydrate</div><div class="value" id="prev-carbs">—</div></div>
+                        <div class="preview-card"><div class="label">Fett</div><div class="value" id="prev-fat">—</div></div>
+                    </div>
+                </div>
+
+                <h3 style="margin:15px 0 12px">📊 Nährwerte (pro Portion)</h3>
+                <p style="font-size:12px;color:#888;margin-bottom:10px">Werden automatisch gefüllt oder manuell anpassen:</p>
+                <div class="nutrition-inputs">
+                    <div class="form-group"><label>Kalorien (kcal)</label><input type="number" id="caloriesPerServing" placeholder="z.B. 450" min="0"></div>
+                    <div class="form-group"><label>Protein (g)</label><input type="number" id="proteinPerServing" placeholder="z.B. 25" min="0" step="0.1"></div>
+                    <div class="form-group"><label>Kohlenhydrate (g)</label><input type="number" id="carbsPerServing" placeholder="z.B. 50" min="0" step="0.1"></div>
+                    <div class="form-group"><label>Fett (g)</label><input type="number" id="fatPerServing" placeholder="z.B. 15" min="0" step="0.1"></div>
+                </div>
+                <button onclick="saveRecipe()" style="width:100%;margin-top:15px;background:#27ae60;font-size:16px">💾 Speichern & Synchronisieren ☁️</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Importieren -->
+    <div id="importieren" class="content">
+        <h2 style="margin-bottom:8px">📋 Rezept importieren</h2>
+        <p style="color:#666;font-size:14px;margin-bottom:24px">Füge einen JSON-Code ein, den du von Perplexity AI erhalten hast – das Rezept wird sofort gespeichert.</p>
+
+        <div style="background:linear-gradient(135deg,#667eea15,#764ba215);border:2px solid #667eea30;border-radius:12px;padding:20px;margin-bottom:24px">
+            <h4 style="color:#667eea;margin-bottom:10px">💡 So geht's:</h4>
+            <ol style="color:#555;font-size:14px;line-height:2;padding-left:20px">
+                <li>Mache ein <strong>Foto</strong> von einem Rezept (Kochbuch, handgeschrieben, Screenshot)</li>
+                <li>Schicke das Foto an <strong>Perplexity AI</strong> im Chat</li>
+                <li>Schreibe dazu: <em>„Bitte als JSON für meine Rezept-App formatieren"</em></li>
+                <li>Kopiere den erhaltenen JSON-Code und füge ihn unten ein</li>
+                <li>Klicke <strong>„Importieren"</strong> – fertig! ✅</li>
+            </ol>
+        </div>
+
+        <div id="importSuccess" class="success-message"></div>
+        <div id="importError"   class="error-message"></div>
+
+        <div class="form-group">
+            <label>JSON-Code hier einfügen:</label>
+            <textarea id="importJson" style="min-height:220px;font-family:monospace;font-size:13px" placeholder='{
+  "name": "Griechischer Salat",
+  "time": 15,
+  "difficulty": 1,
+  "servings": 4,
+  "description": "1. Gemüse schneiden\n2. Feta würfeln\n3. Alles mischen",
+  "ingredients": [
+    { "name": "Tomate", "amount": 3, "unit": "Stück" },
+    { "name": "Gurke", "amount": 1, "unit": "Stück" },
+    { "name": "Feta", "amount": 200, "unit": "g" }
+  ]
+}'></textarea>
+        </div>
+
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+            <button onclick="importRecipe()" style="background:#27ae60;font-size:15px">📥 Rezept importieren</button>
+            <button onclick="document.getElementById('importJson').value=''" style="background:#95a5a6">🗑️ Leeren</button>
+        </div>
+
+        <div style="margin-top:30px;padding:20px;background:#f5f5f5;border-radius:12px">
+            <h4 style="color:#333;margin-bottom:10px">📄 JSON-Format Referenz</h4>
+            <p style="font-size:13px;color:#666;margin-bottom:10px">Perplexity gibt dir dieses Format – alle Felder außer <code>name</code> sind optional:</p>
+            <pre style="background:white;padding:15px;border-radius:8px;font-size:12px;overflow-x:auto;border:1px solid #e0e0e0">{
+  "name": "Rezeptname",          // Pflicht
+  "time": 30,                    // Minuten
+  "difficulty": 2,               // 1-5
+  "servings": 4,                 // Portionen
+  "description": "Zubereitung",  // Schritt für Schritt
+  "ingredients": [
+    { "name": "Zutat", "amount": 100, "unit": "g" }
+  ],
+  "nutrition": {                 // Optional – wird auto berechnet
+    "calories": 350,
+    "protein": 20,
+    "carbs": 40,
+    "fat": 10
+  }
+}</pre>
+        </div>
+    </div>
+</div>
+</body>
+</html>
